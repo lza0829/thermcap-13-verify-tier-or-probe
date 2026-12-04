@@ -72,6 +72,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
           payload TEXT NOT NULL,
           result TEXT NOT NULL,
           tier_seen TEXT NOT NULL,
+          proj_seen TEXT NOT NULL DEFAULT '',
           budget_after INTEGER,
           at TEXT NOT NULL
         );
@@ -113,3 +114,11 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         '''
     )
+    _migrate(conn)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """对已存在的库做幂等补列，保证进程重开后旧库仍可读全字段。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(write_log)").fetchall()}
+    if cols and "proj_seen" not in cols:
+        conn.execute("ALTER TABLE write_log ADD COLUMN proj_seen TEXT NOT NULL DEFAULT ''")

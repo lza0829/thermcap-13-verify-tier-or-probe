@@ -16,6 +16,10 @@ class LoadIn(BaseModel):
     delta_c: float = 8.0
 
 
+class SetTempIn(BaseModel):
+    celsius: float = Field(ge=0.0, le=200.0)
+
+
 class CoolTickIn(BaseModel):
     seconds: int = 5
 
@@ -30,6 +34,10 @@ class RulesIn(BaseModel):
 
 class TierIn(BaseModel):
     tier: str
+
+
+class ListenIn(BaseModel):
+    mode: str
 
 
 class BoardIn(BaseModel):
@@ -95,8 +103,13 @@ def do_write(body: WriteIn):
         left, _cap = th.get_budget(conn, bid)
         rules = th.get_rules(conn)
         cost = int(rules["write_cost"]) if rules else 5
+        # 先看烫核投影真源：限写挡全速时，任何写都不得成功（预算余量不得翻案）
+        proj = th.current_projection(conn, bid)
+        proj_seen = proj["conclusion"]
         result = "成功"
-        if tier == "停写":
+        if not proj["writable"]:
+            result = f"失败:投影{th.CONCL_BLOCK}"
+        elif tier == "停写":
             result = "失败:停写档"
         elif tier == "只读":
             result = "失败:只读档拒写"
@@ -114,13 +127,13 @@ def do_write(body: WriteIn):
             )
             left = left2
         conn.execute(
-            "INSERT INTO write_log(board_id, payload, result, tier_seen, budget_after, at) "
-            "VALUES (?,?,?,?,?,?)",
-            (bid, body.payload, result, tier, left if result.startswith("成功") else left, now()),
+            "INSERT INTO write_log(board_id, payload, result, tier_seen, proj_seen, budget_after, at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (bid, body.payload, result, tier, proj_seen, left, now()),
         )
         th.add_event(conn, bid, "许写", f"{result}|{body.payload}")
         th.refresh_verify(conn, bid)
-        return {"结果": result, "档位": tier, "预算余": left}
+        return {"结果": result, "档位": tier, "听法": proj["kind"], "投影结论": proj_seen, "预算余": left}
 
 
 @router.get("/负载")
@@ -171,6 +184,26 @@ def load_down(body: LoadIn):
             (bid, "卸压", -delta, "成功", now()),
         )
         th.add_event(conn, bid, "卸压", f"-{delta}")
+        th.maybe_auto_tier(conn, bid)
+        th.refresh_verify(conn, bid)
+        return {"最高": th.max_probe_c(conn, bid), "档位": th.get_tier(conn, bid)}
+
+
+@router.post("/负载/设温")
+def load_set_temp(body: SetTempIn):
+    """直接把所有存活探头压到同一温度，用于精确造档温打架（先改档/加压再调温）。"""
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        t = float(body.celsius)
+        conn.execute(
+            "UPDATE probes SET celsius=?, at=? WHERE board_id=? AND alive='是'",
+            (t, now(), bid),
+        )
+        conn.execute(
+            "INSERT INTO load_log(board_id, action, delta_c, result, at) VALUES (?,?,?,?,?)",
+            (bid, "设温", t, "成功", now()),
+        )
+        th.add_event(conn, bid, "设温", f"->{t:.1f}")
         th.maybe_auto_tier(conn, bid)
         th.refresh_verify(conn, bid)
         return {"最高": th.max_probe_c(conn, bid), "档位": th.get_tier(conn, bid)}
@@ -363,12 +396,44 @@ def get_verify():
         rows = conn.execute(
             "SELECT * FROM verify_proj WHERE board_id=? ORDER BY id", (bid,)
         ).fetchall()
+        cur = th.current_projection(conn, bid)
         return {
             "板芯": bid,
+            "听法": cur["kind"],
             "投影": [row_dict(r) for r in rows],
+            "两听": th.build_projections(conn, bid),
+            "当前真源": {
+                "听法": cur["kind"],
+                "结论": cur["conclusion"],
+                "可写": cur["writable"],
+                "投影原文": cur["projection"],
+            },
             "档位": th.get_tier(conn, bid),
             "最高": th.max_probe_c(conn, bid),
-            "预算": th.get_budget(conn, bid),
+            "全速阈旁读": th.full_speed_threshold(conn),
+            "升档阈旁读": th.up_threshold(conn),
+        }
+
+
+@router.post("/烫核/听法")
+def set_listen(body: ListenIn):
+    with db() as conn:
+        bid = th.active_board_id(conn)
+        if body.mode not in th.MODES:
+            raise HTTPException(400, "未知听法，只允许 听档位 / 听探温")
+        th.set_listen_mode(conn, bid, body.mode)
+        th.add_event(conn, bid, "切听法", body.mode)
+        th.refresh_verify(conn, bid)
+        cur = th.current_projection(conn, bid)
+        return {
+            "板芯": bid,
+            "听法": cur["kind"],
+            "当前真源": {
+                "听法": cur["kind"],
+                "结论": cur["conclusion"],
+                "可写": cur["writable"],
+                "投影原文": cur["projection"],
+            },
         }
 
 
